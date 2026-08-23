@@ -1,0 +1,347 @@
+package app.aaps.plugins.aps.openAPSAutoISF
+
+import app.aaps.core.data.aps.SMBDefaults
+import app.aaps.core.interfaces.aps.GlucoseStatusAutoIsf
+import app.aaps.core.interfaces.aps.OapsProfileAutoIsf
+import app.aaps.core.interfaces.automation.AutomationStateInterface
+import app.aaps.core.interfaces.bgQualityCheck.BgQualityCheck
+import app.aaps.core.interfaces.constraints.ConstraintsChecker
+import app.aaps.core.interfaces.db.PersistenceLayer
+import app.aaps.core.interfaces.iob.GlucoseStatusProvider
+import app.aaps.core.interfaces.profiling.Profiler
+import app.aaps.core.interfaces.ui.UiInteraction
+import app.aaps.core.keys.BooleanKey
+import app.aaps.core.keys.DoubleKey
+import app.aaps.core.keys.IntKey
+import app.aaps.core.keys.UnitDoubleKey
+import app.aaps.shared.tests.TestBaseWithProfile
+import com.google.common.truth.Truth.assertThat
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import org.mockito.Mock
+import org.mockito.kotlin.whenever
+
+class OpenAPSAutoISFPluginTest : TestBaseWithProfile() {
+
+    @Mock lateinit var constraintChecker: ConstraintsChecker
+    @Mock lateinit var persistenceLayer: PersistenceLayer
+    @Mock lateinit var glucoseStatusProvider: GlucoseStatusProvider
+    @Mock lateinit var determineBasalSMB: DetermineBasalAutoISF
+    @Mock lateinit var bgQualityCheck: BgQualityCheck
+    @Mock lateinit var profiler: Profiler
+    @Mock lateinit var uiInteraction: UiInteraction
+    @Mock lateinit var automationStateService: AutomationStateInterface
+    private lateinit var openAPSAutoISFPlugin: OpenAPSAutoISFPlugin
+
+    @BeforeEach fun prepare() {
+        openAPSAutoISFPlugin = OpenAPSAutoISFPlugin(
+            aapsLogger, rxBus, constraintChecker, rh, profileFunction, profileUtil, config, activePlugin,
+            iobCobCalculator, hardLimits, preferences, dateUtil, processedTbrEbData, persistenceLayer, glucoseStatusProvider,
+            bgQualityCheck, uiInteraction, determineBasalSMB, profiler,
+            GlucoseStatusCalculatorAutoIsf(aapsLogger, iobCobCalculator, dateUtil, deltaCalculator), apsResultProvider
+        )
+        openAPSAutoISFPlugin.automationStateService = automationStateService
+    }
+
+    @Test
+    fun specialEnableConditionTest() {
+        whenever(config.isEngineeringMode()).thenReturn(true)
+        whenever(config.isDev()).thenReturn(true)
+        assertThat(openAPSAutoISFPlugin.specialEnableCondition()).isTrue()
+    }
+
+    @Test
+    fun specialShowInListConditionTest() {
+        assertThat(openAPSAutoISFPlugin.specialShowInListCondition()).isTrue()
+    }
+
+    @Test
+    fun preferenceScreenTest() {
+        val screen = preferenceManager.createPreferenceScreen(context)
+        openAPSAutoISFPlugin.addPreferenceScreen(preferenceManager, screen, context, null)
+        assertThat(screen.preferenceCount).isGreaterThan(0)
+    }
+
+    @Suppress("KotlinConstantConditions")
+    @Test
+    fun activityMonitor() {
+        //`when`(Calendar.getInstance().get(Calendar.HOUR_OF_DAY)).thenReturn(0)
+        // TODO without being able to provide tests data for phone_moved most tests are useless
+        //`when`(PhoneMovementDetector.phoneMoved()).thenReturn(false)
+        whenever(preferences.get(DoubleKey.ActivityScaleFactor)).thenReturn(0.5)
+        whenever(preferences.get(DoubleKey.InactivityScaleFactor)).thenReturn(1.5)
+        whenever(preferences.get(BooleanKey.ActivityMonitorOvernight)).thenReturn(false)
+        whenever(preferences.get(IntKey.ActivityMonitorIdleStart)).thenReturn(22)
+        whenever(preferences.get(IntKey.ActivityMonitorIdleEnd)).thenReturn(6)
+        whenever(preferences.get(BooleanKey.ApsActivityDetection)).thenReturn(false)
+
+        assertThat(openAPSAutoISFPlugin.activityMonitor(true, 80.0, 90.0, 2)).isEqualTo(1.0) // not selected in preferences
+
+        whenever(preferences.get(BooleanKey.ApsActivityDetection)).thenReturn(true)
+        assertThat(openAPSAutoISFPlugin.activityMonitor(true, 80.0, 90.0, 2)).isEqualTo(1.0) // Temp Target
+        assertThat(openAPSAutoISFPlugin.activityMonitor(false, 80.0, 90.0, 2)).isEqualTo(1.0) // bg < target
+        assertThat(openAPSAutoISFPlugin.activityMonitor(false, 99.0, 90.0, 2)).isEqualTo(1.0) // bg > target
+        //whenever(PhoneMovementDetector.phoneMoved()).thenReturn(true)
+        assertThat(openAPSAutoISFPlugin.activityMonitor(false, 99.0, 90.0, 2)).isEqualTo(1.0) // sleeping hours
+        whenever(preferences.get(IntKey.ActivityMonitorIdleStart)).thenReturn(3)
+        // assertThat(openAPSAutoISFPlugin.activityMonitor(false, 99.0, 90.0, 2)).isEqualTo(1.3) // inactivity; disable phoneMoved first for this to work !!
+        //whenever(StepService.getRecentStepCount5Min()).thenReturn(500)
+        // assertThat(openAPSAutoISFPlugin.activityMonitor(false, 99.0, 90.0, 2)).isEqualTo(0.85) // activity
+    }
+
+    @Test
+    fun withinISFLimitsTest() {
+        val autoIsfMin = 0.7
+        val autoIsfMax = 1.2
+        var sens = 1.1  // from Autosens
+        val originSens = ""
+        var ttSet = false
+        var exerciseModeActive = false
+        var resistanceModeActive = false
+        val targetBg = 120.0
+        val normalTarget = 100
+        var stepActivityDetected = false
+        val stepInactivityDetected = false
+        whenever(preferences.get(BooleanKey.ApsActivityDetection)).thenReturn(false)
+
+        assertThat(openAPSAutoISFPlugin.withinISFlimits(1.7, autoIsfMin, autoIsfMax, sens, exerciseModeActive, resistanceModeActive, stepActivityDetected, stepInactivityDetected)).isEqualTo(1.2) // upper limit
+        assertThat(openAPSAutoISFPlugin.withinISFlimits(0.5, autoIsfMin, autoIsfMax, sens, exerciseModeActive, resistanceModeActive, stepActivityDetected, stepInactivityDetected)).isEqualTo(0.7) // lower limit
+        sens = 1.5  // from Autosens
+        assertThat(openAPSAutoISFPlugin.withinISFlimits(1.7, autoIsfMin, autoIsfMax, sens, exerciseModeActive, resistanceModeActive, stepActivityDetected, stepInactivityDetected)).isEqualTo(1.5) // autosens 1.5 wins
+        sens = 0.5  // from Autosens
+        assertThat(openAPSAutoISFPlugin.withinISFlimits(0.5, autoIsfMin, autoIsfMax, sens, exerciseModeActive, resistanceModeActive, stepActivityDetected, stepInactivityDetected)).isEqualTo(0.5) // autosens 0.5 wins
+        exerciseModeActive = true
+        assertThat(openAPSAutoISFPlugin.withinISFlimits(0.5, autoIsfMin, autoIsfMax, sens, exerciseModeActive, resistanceModeActive, stepActivityDetected, stepInactivityDetected)).isEqualTo(0.35) // exercise mode
+        stepActivityDetected = true
+        assertThat(openAPSAutoISFPlugin.withinISFlimits(0.5, autoIsfMin, autoIsfMax, sens, exerciseModeActive, resistanceModeActive, stepActivityDetected, stepInactivityDetected)).isEqualTo(0.35) // Activity mode
+    }
+
+    @Test
+    fun determine_varSMBRatioTest() {
+        whenever(preferences.get(DoubleKey.ApsAutoIsfSmbDeliveryRatio)).thenReturn(0.55)
+        whenever(preferences.get(DoubleKey.ApsAutoIsfSmbDeliveryRatioMin)).thenReturn(0.4)
+        whenever(preferences.get(DoubleKey.ApsAutoIsfSmbDeliveryRatioMax)).thenReturn(0.6)
+        whenever(preferences.get(DoubleKey.ApsAutoIsfSmbDeliveryRatioBgRange)).thenReturn(20.0)
+        //whenever(preferences.get(DoubleKey.ApsAutoIsfSmbMaxRangeExtension)).thenReturn(1.0)
+
+        assertThat(openAPSAutoISFPlugin.determine_varSMBratio(100, 90.0, "fullLoop")).isEqualTo(0.55)
+        assertThat(openAPSAutoISFPlugin.determine_varSMBratio(180, 90.0, "fullLoop")).isEqualTo(0.6)
+        assertThat(openAPSAutoISFPlugin.determine_varSMBratio(100, 90.0, "enforced")).isEqualTo(0.5)
+        assertThat(openAPSAutoISFPlugin.determine_varSMBratio(80, 90.0, "enforced")).isEqualTo(0.4)
+        assertThat(openAPSAutoISFPlugin.determine_varSMBratio(180, 90.0, "enforced")).isEqualTo(0.6)
+        whenever(preferences.get(DoubleKey.ApsAutoIsfSmbDeliveryRatioBgRange)).thenReturn(0.0)
+        assertThat(openAPSAutoISFPlugin.determine_varSMBratio(180, 90.0, "enforced")).isEqualTo(0.55)
+    }
+
+    @Test
+    fun interpolateTest() {
+        whenever(preferences.get(DoubleKey.ApsAutoIsfLowBgWeight)).thenReturn(10.0)
+        whenever(preferences.get(DoubleKey.ApsAutoIsfHighBgWeight)).thenReturn(1.0)
+        assertThat(openAPSAutoISFPlugin.interpolate(45.0)).isEqualTo(-5.0)
+        assertThat(openAPSAutoISFPlugin.interpolate(55.0)).isEqualTo(-5.0)
+        assertThat(openAPSAutoISFPlugin.interpolate(100.0)).isEqualTo(0.0)
+        assertThat(openAPSAutoISFPlugin.interpolate(130.0)).isEqualTo(0.25)
+        assertThat(openAPSAutoISFPlugin.interpolate(230.0)).isEqualTo(0.7)
+    }
+
+    @Test
+    fun loop_smbTest() {
+        val profile = OapsProfileAutoIsf(
+            dia = 0.0, // not used
+            min_5m_carbimpact = 0.0, // not used
+            max_iob = 10.0,
+            max_daily_basal = 0.5,
+            max_basal = 0.0,
+            min_bg = 90.0,
+            max_bg = 90.0,
+            target_bg = 90.0,
+            carb_ratio = 10.0,
+            sens = 100.0,
+            autosens_adjust_targets = false, // not used
+            max_daily_safety_multiplier = preferences.get(DoubleKey.ApsMaxDailyMultiplier),
+            current_basal_safety_multiplier = preferences.get(DoubleKey.ApsMaxCurrentBasalMultiplier),
+            lgsThreshold = profileUtil.convertToMgdlDetect(preferences.get(UnitDoubleKey.ApsLgsThreshold)).toInt(),
+            high_temptarget_raises_sensitivity = false,
+            low_temptarget_lowers_sensitivity = preferences.get(BooleanKey.ApsAutoIsfLowTtLowersSens), // was false,
+            sensitivity_raises_target = preferences.get(BooleanKey.ApsSensitivityRaisesTarget),
+            resistance_lowers_target = preferences.get(BooleanKey.ApsResistanceLowersTarget),
+            adv_target_adjustments = SMBDefaults.adv_target_adjustments,
+            exercise_mode = SMBDefaults.exercise_mode,
+            half_basal_exercise_target = preferences.get(UnitDoubleKey.ApsAutoIsfHalfBasalExerciseTarget),
+            activity_detection = preferences.get(BooleanKey.ApsActivityDetection),
+            recent_steps_5_minutes  = 5,
+            recent_steps_10_minutes = 10,
+            recent_steps_15_minutes = 15,
+            recent_steps_30_minutes = 30,
+            recent_steps_60_minutes = 60,
+            phone_moved = false,
+            time_since_start = 120,
+            now = 15,
+            maxCOB = SMBDefaults.maxCOB,
+            skip_neutral_temps = false,
+            remainingCarbsCap = SMBDefaults.remainingCarbsCap,
+            enableUAM = false,
+            A52_risk_enable = SMBDefaults.A52_risk_enable,
+            SMBInterval = preferences.get(IntKey.ApsMaxSmbFrequency),
+            enableSMB_with_COB = true,
+            enableSMB_with_temptarget = true,
+            allowSMB_with_high_temptarget = false,
+            enableSMB_always = true,
+            enableSMB_after_carbs = true,
+            maxSMBBasalMinutes = preferences.get(IntKey.ApsMaxMinutesOfBasalToLimitSmb),
+            maxUAMSMBBasalMinutes = preferences.get(IntKey.ApsUamMaxMinutesOfBasalToLimitSmb),
+            bolus_increment = 0.1,
+            carbsReqThreshold = preferences.get(IntKey.ApsCarbsRequestThreshold),
+            current_basal = activePlugin.activePump.baseBasalRate,
+            temptargetSet = true,
+            autosens_max = preferences.get(DoubleKey.AutosensMax),
+            out_units = "mg/dl",
+            variable_sens = 111.1,
+            autoISF_version = "3.2.0",
+            enable_autoISF = false,
+            autoISF_max = 1.5,
+            autoISF_min = 0.7,
+            bgAccel_ISF_weight = 0.0,
+            bgBrake_ISF_weight = 0.0,
+            pp_ISF_weight = 0.0,
+            lower_ISFrange_weight = 0.0,
+            higher_ISFrange_weight = 0.0,
+            dura_ISF_weight = 0.0,
+            smb_delivery_ratio = 0.5,
+            smb_delivery_ratio_min = 0.6,
+            smb_delivery_ratio_max = 1.0,
+            smb_delivery_ratio_bg_range = 0.0,
+            smb_max_range_extension = 1.0,
+            enableSMB_EvenOn_OddOff_always = true,
+            iob_threshold_percent = 100,
+            profile_percentage = 100
+        )
+        assertThat(openAPSAutoISFPlugin.loop_smb(false, profile, 11.0, false, 11.1)).isEqualTo("AAPS")
+        whenever(preferences.get(BooleanKey.ApsAutoIsfSmbOnEvenTarget)).thenReturn(true)
+        assertThat(openAPSAutoISFPlugin.loop_smb(true, profile, 11.0, false, 11.1)).isEqualTo("fullLoop")
+        assertThat(openAPSAutoISFPlugin.loop_smb(true, profile, 11.0, true, 10.1)).isEqualTo("iobTH")
+        profile.target_bg = 122.0
+        assertThat(openAPSAutoISFPlugin.loop_smb(true, profile, 11.0, false, 11.1)).isEqualTo("enforced")
+        profile.target_bg = 91.8    //5.1
+        profile.out_units = "mmol/L"
+        assertThat(openAPSAutoISFPlugin.loop_smb(true, profile, 11.0, false, 11.1)).isEqualTo("blocked")
+        profile.target_bg = 149.4   //8.3
+        assertThat(openAPSAutoISFPlugin.loop_smb(true, profile, 11.0, false, 11.1)).isEqualTo("blocked")
+        profile.target_bg = 147.6   //8.2
+        assertThat(openAPSAutoISFPlugin.loop_smb(true, profile, 11.0, false, 11.1)).isEqualTo("enforced")
+        profile.target_bg = 145.8   //8.1
+        assertThat(openAPSAutoISFPlugin.loop_smb(true, profile, 11.0, false, 11.1)).isEqualTo("blocked")
+        profile.target_bg = 144.0   //8.0
+        assertThat(openAPSAutoISFPlugin.loop_smb(true, profile, 11.0, false, 11.1)).isEqualTo("enforced")
+        whenever(preferences.get(BooleanKey.ApsAutoIsfSmbOnEvenTarget)).thenReturn(false)
+        assertThat(openAPSAutoISFPlugin.loop_smb(true, profile, 11.0, false, 11.1)).isEqualTo("AAPS")
+    }
+
+    @Test
+    fun autoISFTest() {
+        // TODO get profile
+        val profile = profileFunction.getProfile(now) ?: return
+
+        val oapsProfile = OapsProfileAutoIsf(
+            dia = 0.0, // not used
+            min_5m_carbimpact = 0.0, // not used
+            max_iob = 10.0,
+            max_daily_basal = 0.5,
+            max_basal = 0.0,
+            min_bg = 91.0,
+            max_bg = 91.0,
+            target_bg = 91.0,
+            carb_ratio = 10.0,
+            sens = 100.0,
+            autosens_adjust_targets = false, // not used
+            max_daily_safety_multiplier = preferences.get(DoubleKey.ApsMaxDailyMultiplier),
+            current_basal_safety_multiplier = preferences.get(DoubleKey.ApsMaxCurrentBasalMultiplier),
+            lgsThreshold = profileUtil.convertToMgdlDetect(preferences.get(UnitDoubleKey.ApsLgsThreshold)).toInt(),
+            high_temptarget_raises_sensitivity = false,
+            low_temptarget_lowers_sensitivity = preferences.get(BooleanKey.ApsAutoIsfLowTtLowersSens), // was false,
+            sensitivity_raises_target = preferences.get(BooleanKey.ApsSensitivityRaisesTarget),
+            resistance_lowers_target = preferences.get(BooleanKey.ApsResistanceLowersTarget),
+            adv_target_adjustments = SMBDefaults.adv_target_adjustments,
+            exercise_mode = SMBDefaults.exercise_mode,
+            half_basal_exercise_target = preferences.get(UnitDoubleKey.ApsAutoIsfHalfBasalExerciseTarget),
+            activity_detection = preferences.get(BooleanKey.ApsActivityDetection),
+            recent_steps_5_minutes  = 5,
+            recent_steps_10_minutes = 10,
+            recent_steps_15_minutes = 15,
+            recent_steps_30_minutes = 30,
+            recent_steps_60_minutes = 60,
+            phone_moved = false,
+            time_since_start = 120,
+            now = 15,
+            maxCOB = SMBDefaults.maxCOB,
+            skip_neutral_temps = false,
+            remainingCarbsCap = SMBDefaults.remainingCarbsCap,
+            enableUAM = false,
+            A52_risk_enable = SMBDefaults.A52_risk_enable,
+            SMBInterval = preferences.get(IntKey.ApsMaxSmbFrequency),
+            enableSMB_with_COB = true,
+            enableSMB_with_temptarget = true,
+            allowSMB_with_high_temptarget = false,
+            enableSMB_always = true,
+            enableSMB_after_carbs = true,
+            maxSMBBasalMinutes = preferences.get(IntKey.ApsMaxMinutesOfBasalToLimitSmb),
+            maxUAMSMBBasalMinutes = preferences.get(IntKey.ApsUamMaxMinutesOfBasalToLimitSmb),
+            bolus_increment = 0.1,
+            carbsReqThreshold = preferences.get(IntKey.ApsCarbsRequestThreshold),
+            current_basal = activePlugin.activePump.baseBasalRate,
+            temptargetSet = true,
+            autosens_max = preferences.get(DoubleKey.AutosensMax),
+            out_units = "mg/dl",
+            variable_sens = 47.11,
+            autoISF_version = "3.2.0",
+            enable_autoISF = false,
+            autoISF_max = 1.5,
+            autoISF_min = 0.7,
+            bgAccel_ISF_weight = 0.0,
+            bgBrake_ISF_weight = 0.0,
+            pp_ISF_weight = 0.0,
+            lower_ISFrange_weight = 0.0,
+            higher_ISFrange_weight = 0.0,
+            dura_ISF_weight = 0.0,
+            smb_delivery_ratio = 0.5,
+            smb_delivery_ratio_min = 0.6,
+            smb_delivery_ratio_max = 1.0,
+            smb_delivery_ratio_bg_range = 0.0,
+            smb_max_range_extension = 1.0,
+            enableSMB_EvenOn_OddOff_always = true,
+            iob_threshold_percent = 100,
+            profile_percentage = 100
+        )
+        assertThat(openAPSAutoISFPlugin.autoISF(profile)).isEqualTo(47.11)                             // inactive
+        whenever(oapsProfile.enable_autoISF).thenReturn(true)
+        val glucoseStatus = glucoseStatusProvider.glucoseStatusData as GlucoseStatusAutoIsf
+        whenever(glucoseStatus.corrSqu).thenReturn(0.4711)
+        assertThat(openAPSAutoISFPlugin.autoISF(profile)).isEqualTo(47.11)                             // bad parabola
+        whenever(preferences.get(BooleanKey.ApsAutoIsfHighTtRaisesSens)).thenReturn(true)
+        whenever(preferences.get(IntKey.ApsAutoIsfHalfBasalExerciseTarget)).thenReturn(160)
+        assertThat(openAPSAutoISFPlugin.autoISF(profile)).isEqualTo(47.11 * 2.0)                       // exercise mode w/o AutoISF
+        whenever(glucoseStatus.corrSqu).thenReturn(0.95)
+        whenever(glucoseStatus.glucose).thenReturn(90.0)
+        whenever(glucoseStatus.a0).thenReturn(90.3)
+        whenever(glucoseStatus.a1).thenReturn(2.0)
+        whenever(glucoseStatus.a2).thenReturn(3.0)
+        whenever(glucoseStatus.bgAcceleration).thenReturn(2.0 * glucoseStatus.a2)
+        whenever(preferences.get(DoubleKey.ApsAutoIsfBgAccelWeight)).thenReturn(2.0)
+        whenever(preferences.get(BooleanKey.ApsAutoIsfHighTtRaisesSens)).thenReturn(true)
+        whenever(preferences.get(UnitDoubleKey.ApsAutoIsfHalfBasalExerciseTarget)).thenReturn(160.0)
+        assertThat(openAPSAutoISFPlugin.autoISF(profile)).isEqualTo(47.11 * 2.0)                       // exercise mode w/o AutoISF
+        whenever(glucoseStatus.corrSqu).thenReturn(0.95)
+        whenever(glucoseStatus.glucose).thenReturn(90.0)
+        whenever(glucoseStatus.a0).thenReturn(90.3)
+        whenever(glucoseStatus.a1).thenReturn(2.0)
+        whenever(glucoseStatus.a2).thenReturn(3.0)
+        whenever(glucoseStatus.bgAcceleration).thenReturn(2.0 * glucoseStatus.a2)
+        whenever(preferences.get(DoubleKey.ApsAutoIsfBgAccelWeight)).thenReturn(2.0)
+        assertThat(openAPSAutoISFPlugin.autoISF(profile)).isEqualTo(47.11 * 2.0 * 2.0)                 // acce_ISF + exercise mode
+        whenever(preferences.get(BooleanKey.ApsAutoIsfHighTtRaisesSens)).thenReturn(false)
+        assertThat(openAPSAutoISFPlugin.autoISF(profile)).isEqualTo(47.11 * 2.0)                       // acce_ISF w/o exercise mode
+        whenever(preferences.get(DoubleKey.ApsAutoIsfLowBgWeight)).thenReturn(2.0)
+        assertThat(openAPSAutoISFPlugin.autoISF(profile)).isEqualTo(47.11 * 1.0)                       // bg_ISF strengthened by acce_ISF
+
+    }
+}
